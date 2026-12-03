@@ -186,12 +186,18 @@ After setup, HA registers three devices under Settings → Devices & Services:
 | Binary sensor | User Sitting, Anal Shower Running, Lady Shower Running, Dryer Running |
 | Sensor | **BLE Connection** — shows `{BLE device name} (MAC)` after the first successful poll, or just the MAC until then |
 | Sensor | Model, Serial Number, SAP Number, Production Date, Initial Operation Date, SOC Versions, **Firmware Version** (e.g. `RS28.0 TS199`), **Firmware Release Date**, **Cloud Firmware Version**, **Cloud Firmware Release Date** |
-| Binary sensor | **Firmware Update Available** — `True` when the Geberit cloud has a newer firmware than the device; checked once per hour (failed checks are also cached — no retry until the next hour) |
+| Binary sensor | **Firmware Update Available** — `True` when the Geberit cloud has a newer firmware than the device; checked hourly and when the installed version changes |
 | Sensor (descale) | Days Until Next Descale, Days Until Shower Restricted, Shower Cycles Until Confirmation, Number of Descale Cycles, Last Descale, Unposted Shower Cycles |
 | Sensor (filter) | **Days Until Filter Change**, **Last Filter Reset** (timestamp), **Filter Reset Count** |
 | Button | Toggle Lid, Toggle Anal Shower, Toggle Lady Shower |
 | Sensor (poll) | Last Poll, Poll Interval, Next Poll |
 | Sensor | **BLE Signal** — Geberit BLE advertisement RSSI in dBm (signal strength between ESP32 and toilet) |
+
+For legacy AquaClean devices such as Mera and Sela, every poll reads live state, including
+whether a descaling cycle is in progress. Identification, firmware version, filter status, and
+descaling counters refresh on the first successful poll and on the next poll after five minutes.
+Resetting the filter counter, confirming descaling, or postponing it in Home Assistant makes
+the next poll refresh those readings.
 
 ### AquaClean Proxy *(only when ESPHome host is configured)*
 
@@ -278,9 +284,9 @@ internet access.
 
 ### How the HACS integration checks for firmware
 
-The HACS integration performs the same cloud-based firmware check. After the first
-successful Bluetooth connection to your toilet, the integration queries the Geberit
-firmware service to determine:
+The HACS integration performs the same cloud-based firmware check. It releases the
+Bluetooth connection before querying the Geberit firmware service, so the app or physical
+remote can use the toilet while Home Assistant waits for the response. The check compares:
 
 - The currently installed firmware version (read from the device over Bluetooth)
 - The latest available firmware version in the Geberit cloud

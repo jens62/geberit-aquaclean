@@ -40,6 +40,10 @@ _ESP32_RESTART_SLEEP = 30       # seconds to wait after sending ESP32 restart co
 # Slow polls (every Nth) read all 99 DpIds (~22 s) for diagnostic/static data.
 _ALBA_SLOW_POLL_EVERY = 10
 
+# Legacy AquaClean polls always read live system parameters. Identification,
+# firmware and maintenance counters can be shared across successive polls.
+_MERA_DIAGNOSTICS_INTERVAL = 5 * 60
+
 # Tracks entry_ids that already triggered the onboarding fast-restart in this process.
 # ConfigEntryNotReady causes HA to recreate the coordinator (fresh _consecutive_failures=0),
 # which would re-fire the restart indefinitely.  Module-level storage survives recreation.
@@ -148,13 +152,15 @@ class AquaCleanCoordinator(DataUpdateCoordinator):
         # read only 9 live-changing DpIds and merge with this cache.
         self._alba_slow_cache: dict = {}
         self._alba_poll_num: int = 0
+        self._mera_diagnostics: dict = {}
+        self._mera_diagnostics_due = 0.0
         # Stored-settings cache for Mera devices. Fetched once per device boot; cleared
         # when a write is issued via async_set_profile_setting / async_set_common_setting.
         # Both setting types change rarely (only on explicit user action) — re-fetching
         # every poll wastes ~3.6 s of BLE time (11 profile + 7 common queries).
         self._mera_profile_settings_cache: dict | None = None
         self._mera_common_settings_cache: dict | None = None
-        # Firmware cloud check: result cached here; re-checked hourly inside _do_poll.
+        # Firmware cloud check: re-checked hourly after releasing the BLE connection.
         self._firmware_update_result: dict | None = None
         self._last_firmware_check_at: datetime | None = None
         self._identification_logged: bool = False
@@ -262,6 +268,21 @@ class AquaCleanCoordinator(DataUpdateCoordinator):
             self._ble_connected_sensor.async_write_ha_state()
 
     async def _async_update_data(self) -> dict:
+        data = await self._poll_with_recovery()
+        # The BLE connection and its locks are already released. A firmware
+        # catalog request can take up to 30 seconds, even if the device is idle.
+        await self._update_firmware_status(data.get("firmware_version"))
+        firmware = self._firmware_update_result or {}
+        return {
+            **data,
+            "next_poll": datetime.now(timezone.utc) + self.update_interval,
+            "firmware_update_available": firmware.get("update_available"),
+            "firmware_version_date": firmware.get("device_firmware_date"),
+            "cloud_firmware_version": firmware.get("cloud_version"),
+            "cloud_firmware_date": firmware.get("cloud_firmware_date"),
+        }
+
+    async def _poll_with_recovery(self) -> dict:
         """Circuit-breaker wrapper: tracks consecutive failures, triggers ESP32 restart.
 
         Onboarding fast-restart: if this is the very first poll attempt (_device_type is
@@ -591,32 +612,6 @@ class AquaCleanCoordinator(DataUpdateCoordinator):
                         data={**self.config_entry.data, CONF_DEVICE_TYPE: self._device_model},
                     )
 
-            # Firmware cloud check: inline on first poll (result is None) and every 3600 s.
-            fw = result_data.get("firmware_version")
-            if fw:
-                now_utc = datetime.now(timezone.utc)
-                should_check = (
-                    self._firmware_update_result is None
-                    or self._last_firmware_check_at is None
-                    or (now_utc - self._last_firmware_check_at).total_seconds() >= 3600
-                )
-                if should_check:
-                    try:
-                        from aquaclean_console_app.FirmwareUpdateService import check_firmware_update
-                        self._firmware_update_result = await check_firmware_update(fw)
-                        self._last_firmware_check_at = now_utc
-                        _fw_result = self._firmware_update_result
-                        if _fw_result.get("error"):
-                            _LOGGER.warning("Firmware cloud check failed: %s", _fw_result["error"])
-                        else:
-                            _LOGGER.info(
-                                "Firmware cloud check: device=%s cloud=%s series=%s update_available=%s",
-                                _fw_result.get("device_version"), _fw_result.get("cloud_version"),
-                                _fw_result.get("series"), _fw_result.get("update_available"),
-                            )
-                    except Exception as exc:
-                        _LOGGER.warning("Firmware update check error: %s", exc)
-
             poll_ms = int((time.perf_counter() - t_poll) * 1000)
             self._last_poll_ms = poll_ms
 
@@ -640,7 +635,6 @@ class AquaCleanCoordinator(DataUpdateCoordinator):
                 # Poll timing
                 "poll_epoch": poll_start,
                 "poll_interval": self.update_interval.total_seconds(),
-                "next_poll": datetime.now(timezone.utc) + self.update_interval,
                 # ESPHome / BLE connection info
                 "esphome_name": self._esphome_name_cache,
                 "ble_name": self._ble_name_cache,
@@ -667,11 +661,6 @@ class AquaCleanCoordinator(DataUpdateCoordinator):
                 "max_wifi_rssi": self._wifi_rssi_max,
                 "transport": self._transport,
                 "ble_dis_info": connector.ble_dis_info,
-                # Firmware cloud check (populated asynchronously after first poll)
-                "firmware_update_available": (self._firmware_update_result or {}).get("update_available"),
-                "firmware_version_date": (self._firmware_update_result or {}).get("device_firmware_date"),
-                "cloud_firmware_version": (self._firmware_update_result or {}).get("cloud_version"),
-                "cloud_firmware_date": (self._firmware_update_result or {}).get("cloud_firmware_date"),
             }
 
         except UpdateFailed:
@@ -705,33 +694,99 @@ class AquaCleanCoordinator(DataUpdateCoordinator):
                 except Exception:
                     pass
 
-    async def _build_mera_result(self, client) -> dict:
-        """Phase 2 data fetch for Mera Comfort devices."""
-        from aquaclean_console_app.aquaclean_core.Clients.AquaCleanBaseClient import BLEPeripheralTimeoutError
+    async def _update_firmware_status(self, firmware_version: str | None) -> None:
+        """Refresh cached firmware metadata outside the BLE session."""
+        if not firmware_version:
+            return
 
-        ident = await client.base_client.get_device_identification_async(0)
-        initial_op_date = await client.base_client.get_device_initial_operation_date()
-        state = await client.base_client.get_system_parameter_list_async(
+        now = datetime.now(timezone.utc)
+        if (
+            self._firmware_update_result is not None
+            and self._firmware_update_result.get("device_version") == firmware_version
+            and self._last_firmware_check_at is not None
+            and now - self._last_firmware_check_at < timedelta(hours=1)
+        ):
+            return
+        try:
+            from aquaclean_console_app.FirmwareUpdateService import check_firmware_update
+            result = await check_firmware_update(firmware_version)
+        except Exception as exc:
+            _LOGGER.warning("Firmware update check error: %s", exc)
+        else:
+            self._firmware_update_result = result
+            self._last_firmware_check_at = now
+            if result.get("error"):
+                _LOGGER.warning("Firmware cloud check failed: %s", result["error"])
+            else:
+                _LOGGER.info(
+                    "Firmware cloud check: device=%s cloud=%s series=%s update_available=%s",
+                    result.get("device_version"), result.get("cloud_version"),
+                    result.get("series"), result.get("update_available"),
+                )
+
+    async def _build_mera_result(self, client) -> dict:
+        """Fetch live state every cycle and refresh diagnostics periodically."""
+        base = client.base_client
+        refresh_diagnostics = time.monotonic() >= self._mera_diagnostics_due
+        if refresh_diagnostics:
+            ident = await base.get_device_identification_async(0)
+            initial_op_date = await base.get_device_initial_operation_date()
+        state = await base.get_system_parameter_list_async(
             [0, 1, 2, 3, 4, 5, 6, 7, 12, 13]  # 12=LidOffset, 13=ShowerArmOffset; data_array[8],[9]
         )
-        stats = await client.base_client.get_statistics_descale_async()
-        soc_versions = await client.base_client.get_soc_application_versions_async()
-        firmware_versions = await client.base_client.get_firmware_version_list_async()
-        filter_status = await client.base_client.get_filter_status_async()
+        diagnostics = self._mera_diagnostics
+        if refresh_diagnostics:
+            stats = await base.get_statistics_descale_async()
+            soc_versions = await base.get_soc_application_versions_async()
+            firmware_versions = await base.get_firmware_version_list_async()
+            filter_status = await base.get_filter_status_async()
+            diagnostics = {
+                # Device identification
+                "sap_number": ident.sap_number,
+                "serial_number": ident.serial_number,
+                "production_date": ident.production_date,
+                "description": ident.description,
+                "initial_operation_date": initial_op_date,
+                # Descale statistics
+                "days_until_next_descale": stats.days_until_next_descale,
+                "days_until_shower_restricted": stats.days_until_shower_restricted,
+                "shower_cycles_until_confirmation": stats.shower_cycles_until_confirmation,
+                "number_of_descale_cycles": stats.number_of_descale_cycles,
+                "date_time_at_last_descale": (
+                    datetime.fromtimestamp(stats.date_time_at_last_descale).strftime("%d.%m.%Y")
+                    if stats.date_time_at_last_descale and stats.date_time_at_last_descale > 0
+                    else "Never"
+                ),
+                "unposted_shower_cycles": stats.unposted_shower_cycles,
+                "soc_versions": str(soc_versions) if soc_versions else None,
+                "firmware_version": (firmware_versions or {}).get("main"),
+                # Filter status
+                "filter_days_remaining": (filter_status or {}).get("days_until_filter_change"),
+                "filter_last_reset": (
+                    datetime.fromtimestamp(ts, tz=timezone.utc)
+                    if (ts := (filter_status or {}).get("last_filter_reset")) and ts > 0
+                    else None
+                ),
+                "filter_reset_count": (filter_status or {}).get("filter_reset_count"),
+                "filter_next_change": (
+                    datetime.fromtimestamp(ts, tz=timezone.utc)
+                    if (ts := (filter_status or {}).get("next_filter_change")) and ts > 0
+                    else None
+                ),
+            }
+
         if self._mera_profile_settings_cache is None:
-            self._mera_profile_settings_cache = await client.base_client.get_stored_profile_settings_async()
+            self._mera_profile_settings_cache = await base.get_stored_profile_settings_async()
         profile_settings = self._mera_profile_settings_cache
         if self._mera_common_settings_cache is None:
-            self._mera_common_settings_cache = await client.base_client.get_stored_common_settings_async()
+            self._mera_common_settings_cache = await base.get_stored_common_settings_async()
         common_settings = self._mera_common_settings_cache
 
+        if refresh_diagnostics:
+            self._mera_diagnostics = diagnostics
+            self._mera_diagnostics_due = time.monotonic() + _MERA_DIAGNOSTICS_INTERVAL
         return {
-            # Device identification
-            "sap_number": ident.sap_number,
-            "serial_number": ident.serial_number,
-            "production_date": ident.production_date,
-            "description": ident.description,
-            "initial_operation_date": initial_op_date,
+            **diagnostics,
             # Live state
             "is_user_sitting": state.data_array[0] != 0,
             "is_anal_shower_running": state.data_array[3] != 0,
@@ -742,32 +797,6 @@ class AquaCleanCoordinator(DataUpdateCoordinator):
             "shower_arm_offset_position": state.data_array[9], # SPL index 13, position 9
             "descaling_state": state.data_array[4],            # SPL index 4: 0=idle 1=preparing 2=waiting 3=running
             "descaling_duration_min": state.data_array[5],     # SPL index 5: countdown minutes
-            # Descale statistics
-            "days_until_next_descale": stats.days_until_next_descale,
-            "days_until_shower_restricted": stats.days_until_shower_restricted,
-            "shower_cycles_until_confirmation": stats.shower_cycles_until_confirmation,
-            "number_of_descale_cycles": stats.number_of_descale_cycles,
-            "date_time_at_last_descale": (
-                datetime.fromtimestamp(stats.date_time_at_last_descale).strftime("%d.%m.%Y")
-                if stats.date_time_at_last_descale and stats.date_time_at_last_descale > 0
-                else "Never"
-            ),
-            "unposted_shower_cycles": stats.unposted_shower_cycles,
-            "soc_versions": str(soc_versions) if soc_versions else None,
-            "firmware_version": (firmware_versions or {}).get("main"),
-            # Filter status
-            "filter_days_remaining": (filter_status or {}).get("days_until_filter_change"),
-            "filter_last_reset": (
-                datetime.fromtimestamp(ts, tz=timezone.utc)
-                if (ts := (filter_status or {}).get("last_filter_reset")) and ts > 0
-                else None
-            ),
-            "filter_reset_count": (filter_status or {}).get("filter_reset_count"),
-            "filter_next_change": (
-                datetime.fromtimestamp(ts, tz=timezone.utc)
-                if (ts := (filter_status or {}).get("next_filter_change")) and ts > 0
-                else None
-            ),
             # User profile settings
             "ps_odour_extraction":     (profile_settings or {}).get(0),
             "ps_oscillator_state":     (profile_settings or {}).get(1),
@@ -1060,10 +1089,12 @@ class AquaCleanCoordinator(DataUpdateCoordinator):
                     await client.prepare_descaling()
                 elif command == "confirm_descaling":
                     await client.confirm_descaling()
+                    self._mera_diagnostics_due = 0.0
                 elif command == "cancel_descaling":
                     await client.cancel_descaling()
                 elif command == "postpone_descaling":
                     await client.postpone_descaling()
+                    self._mera_diagnostics_due = 0.0
                 elif command == "start_cleaning_device":
                     await client.start_cleaning_device()
                 elif command == "execute_next_cleaning_step":
@@ -1078,6 +1109,7 @@ class AquaCleanCoordinator(DataUpdateCoordinator):
                     await client.lid_position_offset_decrement()
                 elif command == "reset_filter_counter":
                     await client.reset_filter_counter()
+                    self._mera_diagnostics_due = 0.0
                 elif command == "sync_rtc":
                     await client.sync_rtc()
                 elif command == "restart_alba_device":
