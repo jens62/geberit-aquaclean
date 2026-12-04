@@ -18,6 +18,35 @@ from aquaclean_console_app.bluetooth_le.LE.dp_ids import DpId
 
 logger = logging.getLogger(__name__)
 
+# DP 585 DESCALING_STATUS labels, per docs/developer/alba-dpid-reference.md (DpId.cs).
+# Observed on a real Alba (fw RS48.0 TS89): 1 is reported while a user is seated
+# (descaling is disabled during a user session), 4 during the rinse phase.
+_DESCALING_STATUS_LABELS = {0: "Error", 1: "Disabled", 2: "Ready", 3: "Descaling", 4: "Flushing"}
+
+# Error/status DpIds that are bitmasks, keyed by the result-field prefix.
+_ERROR_DPIDS: dict[str, DpId] = {
+    "error_power_supply":        DpId.DP_POWER_SUPPLY_ERROR_STATUS,
+    "error_water_heater":        DpId.DP_WATER_HEATER_ERROR_STATUS,
+    "error_level_control":       DpId.DP_LEVEL_CONTROL_ERROR_STATUS,
+    "error_user_detection":      DpId.DP_USER_DETECTION_ERROR_STATUS,
+    "error_water_pump":          DpId.DP_WATER_PUMP_ERROR_STATUS,
+    "error_spray_arm_drive":     DpId.DP_SPRAY_ARM_DRIVE_ERROR_STATUS,
+    "error_maintenance_request": DpId.DP_MAINTENANCE_REQUEST_STATUS,
+    "error_descaling":           DpId.DP_DESCALING_ERROR_STATUS,
+}
+
+
+def alba_error_codes(dp_id: int, value: Optional[int]) -> list[str]:
+    """Return Geberit-Home-App-style error codes for a bitmask error DpId.
+
+    The app shows an error as 4 hex digits DpId + 2 hex digits bit index, e.g.
+    "02FC03" = DpId 764 (WATER_HEATER_ERROR_STATUS), bit 3 (raw value 0x08).
+    Observed on a real Alba: the app showed "Fejl 02FC03" while DP 764 read 0x08.
+    """
+    if not value:
+        return []
+    return [f"{int(dp_id):04X}{bit:02X}" for bit in range(32) if value & (1 << bit)]
+
 # Ble20 DpId → SPL data_array index mapping.
 # Mirrors the index expectations in _fetch_state / _state_changed_timer_elapsed:
 #   index 0 = IsUserSitting       (DP_USER_DETECTION_STATUS = 607)
@@ -189,10 +218,6 @@ class AlbaBaseClient:
             0: "Error", 1: "Disabled", 2: "Ready",
             3: "Arm Extending", 4: "Cleaning", 5: "Arm Retracting",
         }
-        _DESCALING_STATUS_LABELS = {
-            0: "Idle", 1: "Preparing", 2: "Waiting for descaler",
-            3: "Running", 4: "Done",
-        }
         _PRODUCT_REGISTRATION_LABELS = {0: "None", 1: "Basic", 2: "Full"}
         _SPRAY_ARM_CLEANING_STATUS_RAW = await _u32(DpId.DP_SPRAY_ARM_CLEANING_STATUS)
 
@@ -236,15 +261,17 @@ class AlbaBaseClient:
         op_up    = await _u32(DpId.DP_OPERATION_TIME_SINCE_POWER_UP)
         result["operation_time_total_s"]        = op_total
         result["operation_time_since_power_up_s"] = op_up
-        # Errors (0 = OK)
-        result["error_power_supply"]       = await _bool(DpId.DP_POWER_SUPPLY_ERROR_STATUS)
-        result["error_water_heater"]       = await _bool(DpId.DP_WATER_HEATER_ERROR_STATUS)
-        result["error_level_control"]      = await _bool(DpId.DP_LEVEL_CONTROL_ERROR_STATUS)
-        result["error_user_detection"]     = await _bool(DpId.DP_USER_DETECTION_ERROR_STATUS)
-        result["error_water_pump"]         = await _bool(DpId.DP_WATER_PUMP_ERROR_STATUS)
-        result["error_spray_arm_drive"]    = await _bool(DpId.DP_SPRAY_ARM_DRIVE_ERROR_STATUS)
-        result["error_maintenance_request"] = await _bool(DpId.DP_MAINTENANCE_REQUEST_STATUS)
-        result["error_descaling"]          = await _bool(DpId.DP_DESCALING_ERROR_STATUS)
+        # Errors (0 = OK). The DpIds are bitmasks: keep the raw value next to the
+        # bool, plus app-style codes (e.g. "02FC03") for all active bits.
+        error_codes: list[str] = []
+        for key, dp_id in _ERROR_DPIDS.items():
+            raw = await _u32(dp_id)
+            result[key] = None if raw is None else bool(raw)
+            result[f"{key}_raw"] = raw
+            error_codes += alba_error_codes(dp_id, raw)
+        result["error_codes"] = error_codes
+        # Storage water heater
+        result.update(await self._read_water_heater(_u32))
         # Modes
         result["demo_mode"]     = await _bool(DpId.DP_DEMO_MODE)
         result["showroom_mode"] = await _bool(DpId.DP_SHOWROOM_MODE)
@@ -266,12 +293,13 @@ class AlbaBaseClient:
         return result
 
     async def get_misc_state_fast_async(self) -> dict:
-        """Read only the 9 fast-changing misc DpIds (~1.8 s, 9 BLE reads).
+        """Read only the 13 fast-changing misc DpIds (~2.6 s, 13 BLE reads).
 
         Returns a subset of get_misc_state_async() keys.  Caller must merge
         this result with a cached full misc dict so all expected keys are present.
         Fields covered: active shower params, spray arm status, descaling status,
-        days until descaling, unaccounted shower cycles, user detection status.
+        days until descaling, unaccounted shower cycles, user detection status,
+        storage water heater (temperature, duty cycle, state, setpoint).
         """
         async def _u32(dp_id: DpId) -> Optional[int]:
             try:
@@ -284,8 +312,6 @@ class AlbaBaseClient:
 
         _SPRAY_LABELS = {0: "Error", 1: "Disabled", 2: "Ready",
                          3: "Arm Extending", 4: "Cleaning", 5: "Arm Retracting"}
-        _DESCALING_LABELS = {0: "Idle", 1: "Preparing", 2: "Waiting for descaler",
-                             3: "Running", 4: "Done"}
         result: dict = {}
         result["active_intensity"]   = await _u32(DpId.DP_ACTIVE_ANAL_SPRAY_INTENSITY_STATUS)
         result["active_position"]    = await _u32(DpId.DP_ACTIVE_ANAL_SPRAY_ARM_POSITION_STATUS)
@@ -297,12 +323,36 @@ class AlbaBaseClient:
         result["spray_arm_cleaning_status"] = _SPRAY_LABELS.get(sac, str(sac)) if sac is not None else None
         ds = await _u32(DpId.DP_DESCALING_STATUS)
         result["descaling_status_raw"] = ds
-        result["descaling_status"] = _DESCALING_LABELS.get(ds, str(ds)) if ds is not None else None
+        result["descaling_status"] = _DESCALING_STATUS_LABELS.get(ds, str(ds)) if ds is not None else None
         result["days_until_next_descaling"] = await _u32(DpId.DP_DAYS_UNTIL_NEXT_DESCALING)
         result["unaccounted_shower_cycles"] = await _u32(DpId.DP_UNACCOUNTED_SHOWER_CYCLES)
         ud = await _u32(DpId.DP_USER_DETECTION_STATUS)
         result["user_detection_status"] = None if ud is None else bool(ud)
+        result.update(await self._read_water_heater(_u32))
         return result
+
+    @staticmethod
+    async def _read_water_heater(u32) -> dict:
+        """Read the storage-water-heater DpIds (4 BLE reads).
+
+        Observed on a real Alba (fw RS48.0 TS89), cross-checked against heat-up runs:
+          739 STOR_WTR_HEATER_TEMPERATURE_VALUE: uint32, 0.1 degC (0x0195 = 40.5 degC).
+              The heater only runs while a user is seated (or during descaling);
+              otherwise the tank drifts to room temperature.
+          741 STOR_WTR_HEATER_DUTY_CYCLE: percent (100 while heating up, ~1-5 holding)
+          738 STOR_WTR_HEATER_TEMPERATURE: a state, not a temperature: 0 off,
+              9 heating up, otherwise the setpoint level reached and held
+              (4 at water temperature level 4, 5 at level 5, 7 during descaling)
+          801 STOR_WTR_HEATER_TEMPERATURE_SETPOINT: level, equals the active water
+              temperature level (0-5) while seated, 7 during descaling, 0 idle
+        """
+        temp = await u32(DpId.DP_STOR_WTR_HEATER_TEMPERATURE_VALUE)
+        return {
+            "water_heater_temperature_c": None if temp is None else round(temp / 10, 1),
+            "water_heater_duty_cycle_pct": await u32(DpId.DP_STOR_WTR_HEATER_DUTY_CYCLE),
+            "water_heater_state_raw": await u32(DpId.DP_STOR_WTR_HEATER_TEMPERATURE),
+            "water_heater_setpoint_level": await u32(DpId.DP_STOR_WTR_HEATER_TEMPERATURE_SETPOINT),
+        }
 
     async def get_instanced_stats_async(self) -> dict:
         """Read all instanced DpIds: progress indicators, version strings, statistics counters."""
