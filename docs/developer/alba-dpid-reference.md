@@ -89,6 +89,31 @@ Three flavors of the same counter space:
 
 ---
 
+## Storage water heater and error bitmasks (observed on a real Alba)
+
+Observed on an Alba 250 with fw RS48.0 TS89 (December 2026), by logging raw reads every poll
+and comparing them with the Geberit Home App, the remote LEDs and the physical state.
+
+| DpId | Name | Observed meaning |
+|---:|---|---|
+| 739 | STOR_WTR_HEATER_TEMPERATURE_VALUE | Water temperature, uint32, **0.1 °C** (`0x0195` = 40.5 °C). A heat-up from 33 to 40 °C took about 100 s. Level 4 held about 38 °C, level 5 about 40 °C |
+| 741 | STOR_WTR_HEATER_DUTY_CYCLE | Heater duty, **percent** (100 while heating up, then 1–5 % while holding) |
+| 738 | STOR_WTR_HEATER_TEMPERATURE | A **state**, not a temperature: 0 off, 9 heating up, otherwise the **setpoint level reached and held** (4 at temperature level 4, 5 at level 5, 7 during descaling) |
+| 801 | STOR_WTR_HEATER_TEMPERATURE_SETPOINT | Setpoint **level**: equals the active water-temperature level (0–5) while seated, 7 during descaling, 0 idle |
+
+The heater only runs while a user is seated, or during descaling. Otherwise the tank drifts
+to room temperature, so 739 is the shower temperature only during a session.
+
+**Error DpIds are bitmasks.** `WATER_HEATER_ERROR_STATUS` (764) read `0x08` while the Geberit
+Home App showed **"02FC03"**. The app's code is 4 hex digits DpId + 2 hex digits bit index
+(`0x02FC` = 764, bit 3). `get_misc_state_async()` now returns `error_*_raw` and
+`error_codes` (e.g. `["02FC03"]`) next to the existing booleans.
+`MAINTENANCE_REQUEST_STATUS` (820) read `0x04` while a descale was due (→ `033402`).
+
+**DP 585 DESCALING_STATUS** follows the table below (`0=Error, 1=Disabled, 2=Ready,
+3=Descaling, 4=Flushing`). In practice, 1 is set the moment a user sits down (descaling is
+disabled during a user session), and 4 is the rinse phase after a descale.
+
 ## Full DpId table
 
 **Column key:**
